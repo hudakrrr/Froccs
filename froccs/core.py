@@ -28,6 +28,7 @@ import shutil
 import signal
 import subprocess
 import time
+import urllib.request
 import uuid
 import zlib
 from contextlib import contextmanager
@@ -38,8 +39,8 @@ from typing import Callable, Optional
 from . import proton, registry
 from .i18n import _
 from .paths import (APP_ID, DATA_DIR, DB_FILE, DESKTOP_DIR, ICON_DIR, LAUNCHER,  # noqa: F401
-                    LOG_DIR, PREFIX_DIR, SETTINGS_FILE, SNAPSHOT_DIR, TEMPLATE_DIR,
-                    drive_c, wine_root)
+                    LOG_DIR, PREFIX_DIR, SETTINGS_FILE, DOWNLOAD_DIR, SNAPSHOT_DIR, TEMPLATE_DIR,
+                    drive_c, windows_user_dir, wine_root)
 
 Progress = Callable[[str, float], None]
 
@@ -151,6 +152,9 @@ class App:
     hide_z: bool = False
     com_ports: dict = field(default_factory=dict)   # {"COM1": "/dev/serial/by-id/..."}
     recipe: str = ""
+    options: dict = field(default_factory=dict)     # switches of its extension
+    versioned: bool = False       # updates put the program in a new folder
+    patient: bool = False         # loads slowly: hold back GNOME's "not responding" question
     icon: str = ""
     profile: str = ""             # pre-0.3 field, only read for migration
 
@@ -200,7 +204,36 @@ def save_apps(apps: list[App]) -> None:
 
 
 def get_app(app_id: str) -> Optional[App]:
-    return next((a for a in load_apps() if a.id == app_id), None)
+    app = next((a for a in load_apps() if a.id == app_id), None)
+    return app or _installing_app(app_id)
+
+
+# An app is only added to apps.json once it's installed. But a login link can
+# arrive DURING the install (Autodesk's installer asks you to sign in), and it
+# is handled by a separate `froccs url <id> <link>` process. So an app being
+# installed is written down here, where get_app() finds it.
+
+def _installing_file(app_id: str) -> Path:
+    return DATA_DIR / "run" / f"installing-{app_id}.json"
+
+
+def _installing_app(app_id: str) -> Optional[App]:
+    try:
+        item = json.loads(_installing_file(app_id).read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    app = App(**{k: v for k, v in item.items() if k in App.__dataclass_fields__})
+    return app if app.prefix.is_dir() else None
+
+
+def mark_installing(app: App) -> None:
+    f = _installing_file(app.id)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(asdict(app)))
+
+
+def unmark_installing(app: App) -> None:
+    _installing_file(app.id).unlink(missing_ok=True)
 
 
 def upsert_app(app: App) -> None:
@@ -247,6 +280,40 @@ EATMYDATA = next(iter(sorted(
 
 def ntsync_available() -> bool:
     return os.path.exists("/dev/ntsync") and os.access("/dev/ntsync", os.R_OK | os.W_OK)
+
+
+# Loads the kernel part now and at every start of the computer, unless the
+# distribution already does the latter. Runs as root: nothing variable in here.
+_NTSYNC_ON = """set -e
+modprobe ntsync
+grep -qsx ntsync /usr/lib/modules-load.d/*.conf /etc/modules-load.d/*.conf && exit 0
+mkdir -p /etc/modules-load.d
+echo ntsync > /etc/modules-load.d/ntsync.conf
+"""
+
+
+def enable_ntsync() -> bool:
+    """Turn NTSYNC on in the kernel. The system asks for the password.
+    False: the user closed that window. RuntimeError: it didn't work."""
+    try:
+        r = subprocess.run(["pkexec", "sh", "-c", _NTSYNC_ON], capture_output=True, text=True)
+    except FileNotFoundError:
+        raise RuntimeError("Couldn't ask for the password (pkexec is missing). The health "
+                           "check has a command for the terminal.")
+    if r.returncode == 126:
+        return False
+    for _i in range(20):                     # the device appears a moment later
+        if ntsync_available():
+            break
+        time.sleep(0.1)
+    if not ntsync_available():
+        if r.returncode == 127:
+            raise RuntimeError("The system didn't allow it: it needs an administrator's password.")
+        raise RuntimeError("NTSYNC couldn't be turned on. It needs Linux 6.14 or newer, with "
+                           "the ntsync kernel module.")
+    if r.returncode:
+        raise RuntimeError("NTSYNC is on, but only until the computer restarts.")
+    return True
 
 
 # -------------------------------------------------------- environment --
@@ -389,6 +456,55 @@ def wait_until_idle(prefix: Path, stop=None, poll: float = 2.0) -> None:
             time.sleep(poll)
 
 
+# Windows' own background processes. They keep running after an installer is
+# done; .NET's optimiser (mscorsvw) alone can take many minutes.
+BACKGROUND_EXES = {
+    "services.exe", "winedevice.exe", "svchost.exe", "plugplay.exe", "rpcss.exe",
+    "lsass.exe", "explorer.exe", "tabtip.exe", "wineboot.exe", "conhost.exe",
+    "mscorsvw.exe", "ngen.exe", "umu.exe", "steam.exe", "xalia.exe",
+}
+
+
+def foreground_programs(prefix: Path) -> list[str]:
+    """Names of the real programs running in the prefix, without Windows'
+    background services and without umu/Proton's own Linux processes."""
+    out = []
+    for pid in prefix_pids(prefix):
+        try:
+            argv0 = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0]
+        except OSError:
+            continue
+        name = re.split(r"[\\/]", argv0.decode(errors="replace"))[-1].lower()
+        if name.endswith((".exe", ".tmp", ".msi")) and name not in BACKGROUND_EXES:
+            out.append(name)
+    return out
+
+
+def shut_down_prefix(prefix: Path, timeout: float = 20) -> None:
+    """End what's left in the prefix, like shutting Windows down. The
+    wineserver holds the registry in memory and saves it on SIGTERM, so it is
+    asked first; killing it right away would lose the last changes."""
+    def wineservers() -> list[int]:
+        out = []
+        for pid in prefix_pids(prefix):
+            try:
+                if Path(f"/proc/{pid}/comm").read_text().strip() == "wineserver":
+                    out.append(pid)
+            except OSError:
+                pass
+        return out
+
+    for pid in wineservers():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    end = time.monotonic() + timeout
+    while wineservers() and time.monotonic() < end:
+        time.sleep(0.2)
+    kill_prefix(prefix)
+
+
 def kill_prefix(prefix: Path) -> int:
     pids = prefix_pids(prefix)
     for pid in pids:
@@ -402,7 +518,9 @@ def kill_prefix(prefix: Path) -> int:
 def copy_tree(src: Path, dst: Path) -> None:
     """Reflink copy: instant and free on Btrfs/XFS, normal copy elsewhere."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["cp", "-a", "--reflink=auto", str(src), str(dst)], check=True)
+    # resolve(): a template moved to another drive behind a link must be copied,
+    # not the link, or the app would write into the template itself
+    subprocess.run(["cp", "-a", "--reflink=auto", str(src.resolve()), str(dst)], check=True)
 
 
 # --------------------------------------------------------------- scaling --
@@ -419,8 +537,11 @@ def apply_scale(app: App) -> None:
     HKLM\\System\\CurrentControlSet\\Hardware Profiles\\Current, which is itself a
     link. Editing system.reg by hand could create a broken duplicate there, so
     we let Wine's own regedit write both keys.
+
+    The value can be higher than app.scale: see screens.x11_oversize.
     """
-    dpi = round(96 * app.scale / 100)
+    from . import screens
+    dpi = round(96 * screens.windows_percent(app) / 100)
     root = wine_root(app.prefix)
     user_reg = root / "user.reg"
     if user_reg.exists() and not is_running(app):
@@ -456,6 +577,47 @@ def read_scale(app: App) -> dict[str, Optional[int]]:
     return out
 
 
+# -------------------------------------------------------- windows version --
+
+def windows_major(prefix: Path) -> Optional[int]:
+    """The Windows version programs see: 6 = Windows 7/8, 10 = Windows 10/11."""
+    values = registry.get_values(wine_root(prefix) / "system.reg",
+                                 "Software\\Microsoft\\Windows NT\\CurrentVersion")
+    m = re.match(r"dword:([0-9a-f]+)", values.get("currentmajorversionnumber", ""))
+    return int(m.group(1), 16) if m else None
+
+
+def set_windows_version(prefix: Path, version: str, env: dict, log: Path) -> None:
+    """version: win10, win11..."""
+    _run(["winecfg", "/v", version], env, log)
+    wait_until_idle(prefix)
+
+
+# ---------------------------------------------------------- proton switch --
+
+def settle_proton(app: App) -> None:
+    """
+    The first start with another Proton build updates the prefix's Windows
+    files. With Microsoft's .NET installed, one step of that ("rundll32")
+    stops at an error box and the program never starts. So run the update by
+    itself first, with Wine's own mscoree.dll standing in for .NET's; the
+    installed .NET isn't changed. Takes about 10 seconds, only after a switch.
+    """
+    if not app.dotnet or is_running(app):
+        return
+    build = Path(proton.resolve(app.proton)).name
+    try:                                       # Proton notes its own folder here
+        if f"/{build}/" in (app.prefix / "config_info").read_text():
+            return
+    except OSError:
+        return
+    env = app_env(app)
+    env["WINEDLLOVERRIDES"] += ";mscoree=b"
+    _run(["cmd", "/c", "exit", "0"], env, app.log_file,
+         stop=_InstallerDone(app.prefix, quiet=60))
+    shut_down_prefix(app.prefix)
+
+
 # -------------------------------------------------------------- templates --
 
 class InstallError(RuntimeError):
@@ -465,6 +627,50 @@ class InstallError(RuntimeError):
 def running_installer_text() -> str:
     return _("Running the installer\nFollow the installer's own window. If it "
              "starts the program at the end, close the program to continue.")
+
+
+class _SilentProgress:
+    """A vendor's full installer often runs without any window. Show that it's
+    alive: how much it has installed, and for how long it has been running."""
+
+    def __init__(self, prefix: Path, progress: Progress, every: float = 15,
+                 quiet_after: float = 300):
+        self.root, self.progress = drive_c(prefix), progress
+        self.every, self.quiet_after = every, quiet_after
+        self.began = self.changed = time.monotonic()
+        self.next = 0.0
+        self.first = self.size = self._measure()
+
+    def _measure(self) -> int:
+        from .maint import size_of
+        return size_of(self.root)
+
+    def __call__(self) -> None:
+        now = time.monotonic()
+        if now < self.next:
+            return
+        size = self._measure()
+        if abs(size - self.size) > 1 << 20:
+            self.changed = now
+        self.size = size
+        self.next = time.monotonic() + self.every
+        still = now - self.changed
+        if still >= self.quiet_after:
+            text = _("The installer hasn't written anything for {n} minutes").format(
+                n=int(still // 60)) + "\n" + _("It may still be working. If nothing changes for "
+                                               "a long time, it is probably stuck.")
+        else:
+            text = _("The installer is working in the background") + "\n" + _(
+                "It has no window of its own. This can take 10 to 30 minutes.")
+        text += "\n\n" + _("{mb} MB installed · {n} minutes").format(
+            mb=max(0, size - self.first) >> 20, n=int((now - self.began) // 60))
+        self.progress(text, 0.7)
+
+
+def asks_if_finished(text: str) -> bool:
+    """Is this a progress text where the user may say the installer is done?"""
+    return text == running_installer_text() or text.startswith(
+        _("The installer hasn't written anything for {n} minutes").split("{n}")[0] or "\0")
 
 
 @contextmanager
@@ -496,6 +702,10 @@ def ensure_template(key: str, progress: Progress) -> list[str]:
         tpl = TEMPLATE_DIR / key
         marker = tpl / ".froccs-ready"
         if marker.exists():
+            if key == "dotnet" and windows_major(tpl) == 6:
+                # Built by 0.6.7 or older, see the end of this function.
+                progress(_("Setting the Windows version"), 0.9)
+                set_windows_version(tpl, "win10", base_env(tpl), LOG_DIR / f"template-{key}.log")
             return json.loads(marker.read_text()).get("failed", [])
         shutil.rmtree(tpl, ignore_errors=True)
         env = base_env(tpl)
@@ -524,6 +734,10 @@ def ensure_template(key: str, progress: Progress) -> list[str]:
             if _run(["winetricks", "-q", verb], env, log) != 0:
                 failed.append(verb)
             wait_until_idle(tpl)
+        if key == "dotnet":
+            # The .NET 4.8 step leaves the prefix pretending to be Windows 7,
+            # which WebView2 and most current programs refuse to install on.
+            set_windows_version(tpl, "win10", env, log)
         marker.write_text(json.dumps({"failed": failed, "built": time.time(),
                                       "proton": proton.effective_name()}))
         return failed
@@ -591,13 +805,17 @@ def _reg_add_args(key: str, name, rtype, data) -> list[str]:
 
 
 def install(app: App, installer: Path, progress: Progress, stop=None,
-            extra_verbs: tuple = (), reg_edits: tuple = ()) -> tuple[list[Path], list[str]]:
+            extra_verbs: tuple = (), reg_edits: tuple = (),
+            winver: str = "", installer_args: tuple = (),
+            main_exe: str = "", files: Optional[dict] = None,
+            portable: bool = False) -> tuple[list[Path], list[str]]:
     """
     Full install flow (runs for minutes - call from a thread). Returns
     (candidate programs, failed components). `stop` set = user says the
-    installer is done.
+    installer is done. With `portable`, `installer` is a program or folder that
+    is only copied (see portable.py).
     """
-    from . import devices                      # avoids an import cycle
+    from . import devices, portable as portable_programs     # avoids an import cycle
 
     key = "dotnet" if app.dotnet else "base"
     failed = ensure_template(key, lambda t, f: progress(t, f * 0.55))
@@ -607,12 +825,14 @@ def install(app: App, installer: Path, progress: Progress, stop=None,
         raise InstallError(_("{path} already exists").format(path=app.prefix))
     copy_tree(TEMPLATE_DIR / key, app.prefix)
     (app.prefix / ".froccs-ready").unlink(missing_ok=True)
+    settle_proton(app)
 
     progress(_("Setting display scaling to {pct} %").format(pct=app.scale), 0.6)
     apply_scale(app)
     devices.apply_all(app)
 
     env = _installer_env(app)
+    mark_installing(app)
 
     for n, verb in enumerate(extra_verbs):
         progress(_("Installing {what}").format(what=_(VERB_NAMES.get(verb, verb))), 0.6 + 0.08 * n / len(extra_verbs))
@@ -624,9 +844,18 @@ def install(app: App, installer: Path, progress: Progress, stop=None,
         for edit in reg_edits:
             _run(_reg_add_args(*edit), env, app.log_file)
         wait_until_idle(app.prefix)
+    write_program_files(app, files or {})
+    if winver:                                 # last: components may change it
+        set_windows_version(app.prefix, winver, env, app.log_file)
 
-    progress(running_installer_text(), 0.7)
-    return _run_installer(app, installer, env, progress, stop), failed
+    if portable:
+        wait_until_idle(app.prefix)
+        return prefer_main_exe(portable_programs.add(app, installer, progress),
+                               app, main_exe), failed
+    if not installer_args:                     # else see _SilentProgress
+        progress(running_installer_text(), 0.7)
+    found = _run_installer(app, installer, env, progress, stop, installer_args)
+    return prefer_main_exe(found, app, main_exe), failed
 
 
 def _installer_env(app: App) -> dict:
@@ -638,23 +867,143 @@ def _installer_env(app: App) -> dict:
 
 
 def _run_installer(app: App, installer: Path, env: dict, progress: Progress,
-                   stop=None) -> list[Path]:
+                   stop=None, installer_args: tuple = ()) -> list[Path]:
     """Run the installer in the app's prefix; return the new programs it left."""
-    from . import devices
+    from . import devices, integration
     before = list_exes(app.prefix)
     if installer.suffix.lower() == ".msi":
         args = ["msiexec", "/i", devices.to_windows_path(app, installer)]
     else:
         args = [str(installer)]
-    _run(args, env, app.log_file, cwd=installer.parent, stop=stop)
-    wait_until_idle(app.prefix, stop)
+    done = _InstallerDone(app.prefix, stop)
+    if installer_args:
+        done.tick = _SilentProgress(app.prefix, progress)
+    with integration.catch_login_links(app):
+        _run([*args, *installer_args], env, app.log_file, cwd=installer.parent, stop=done)
+        while prefix_pids(app.prefix) and not done.is_set():
+            time.sleep(1)
+    if done.finished:
+        shut_down_prefix(app.prefix)           # only background services are left
     devices.clean_documents_clutter()          # Wine's empty Music, Pictures... folders
 
     progress(_("Looking for the installed program"), 0.97)
     return rank_candidates(before, list_exes(app.prefix))
 
 
-def install_into(app: App, installer: Path, progress: Progress, stop=None) -> list[Path]:
+def write_program_files(app: App, files: dict) -> None:
+    """A recipe's ready-made settings files: {path below the Windows user
+    folder: text}. A file the program already has is left alone."""
+    user = windows_user_dir(app.prefix)
+    for rel, text in files.items() if user else ():
+        f = user / rel
+        if not f.exists():
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text, encoding="utf-16")
+
+
+class _InstallerDone:
+    """
+    A `stop` event for _run: set when the user says so, or when a program ran
+    in the prefix and for `quiet` seconds only Windows' background services
+    are left.
+    """
+
+    def __init__(self, prefix: Path, user_stop=None, quiet: float = 15):
+        self.prefix, self.user_stop, self.quiet = prefix, user_stop, quiet
+        self.seen = self.finished = False
+        self.last = time.monotonic()
+        self.tick: Callable[[], None] = lambda: None
+
+    def is_set(self) -> bool:
+        self.tick()
+        if self.user_stop is not None and self.user_stop.is_set():
+            return True
+        now = time.monotonic()
+        if foreground_programs(self.prefix):
+            self.seen, self.last = True, now
+        elif self.seen and now - self.last >= self.quiet:
+            self.finished = True
+        return self.finished
+
+
+def download(url: str, dest: Path, progress: Progress, start: float = 0.0,
+             end: float = 1.0, stop=None) -> Path:
+    """Download with progress. `dest` only appears once it's complete; a copy
+    that is already there and as big as the one on the server is reused."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            total = int(r.headers.get("Content-Length") or 0)
+            if total and dest.is_file() and dest.stat().st_size == total:
+                return dest
+            if total and shutil.disk_usage(dest.parent).free < total:
+                raise InstallError(_("Not enough free disk space for the download."))
+            got, shown = 0, 0.0
+            with open(part, "wb") as f:
+                while chunk := r.read(1 << 20):
+                    if stop is not None and stop.is_set():
+                        raise InstallError(_("Download cancelled"))
+                    f.write(chunk)
+                    got += len(chunk)
+                    if time.monotonic() - shown > 0.3:
+                        shown = time.monotonic()
+                        progress(_("Downloading the installer\n{got} of {total} MB").format(
+                            got=got >> 20, total=(total >> 20) or "?"),
+                            start + (end - start) * (got / total if total else 0))
+        if total and got != total:
+            raise proton.DownloadError(_("The download was cut off. Please try again."))
+        part.replace(dest)
+    except OSError as e:
+        raise proton.DownloadError(_("Download failed: {error}").format(
+            error=getattr(e, "reason", e))) from e
+    finally:
+        part.unlink(missing_ok=True)
+    return dest
+
+
+def fetch_installer(recipe, progress: Progress, stop=None) -> Path:
+    """The vendor's full installer for a recipe: the copy in its extension,
+    or else from the vendor's server."""
+    info = recipe.installer
+    if local := recipe.payload(info["file"]):
+        return local
+    return download(info["url"], DOWNLOAD_DIR / info["file"], progress, stop=stop)
+
+
+def forget_installer(installer: Path) -> None:
+    """Installed: free the space, if Fröccs downloaded it."""
+    if installer.parent == DOWNLOAD_DIR:
+        installer.unlink(missing_ok=True)
+
+
+def prefer_main_exe(candidates: list[Path], app: App, main_exe: str) -> list[Path]:
+    """Put the program the recipe names first (newest copy if there are more)."""
+    if not main_exe:
+        return candidates
+    hits = [Path(p) for p in list_exes(app.prefix) if Path(p).name.lower() == main_exe.lower()]
+    hits.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return hits[:1] + [c for c in candidates if c not in hits]
+
+
+def follow_update(app: App) -> None:
+    """Some programs update themselves into a new folder next to the old one
+    (Autodesk: webdeploy/production/<version id>/). Start the newest copy."""
+    if not app.versioned or not app.exe:
+        return
+    exe = Path(app.exe)
+    copies = [p for p in exe.parent.parent.glob(f"*/{exe.name}") if p.is_file()]
+    if not copies:
+        return
+    newest = max(copies, key=lambda p: p.stat().st_mtime)
+    if newest != exe:
+        app.exe = str(newest)
+        if any(a.id == app.id for a in load_apps()):
+            upsert_app(app)
+
+
+def install_into(app: App, installer: Path, progress: Progress, stop=None,
+                 installer_args: tuple = (), portable: bool = False) -> list[Path]:
     """
     Install another program into an existing app's environment, e.g. a mod
     manager next to a game. Both then share the C: drive, registry and
@@ -664,15 +1013,23 @@ def install_into(app: App, installer: Path, progress: Progress, stop=None) -> li
         raise InstallError(_("Close {name} first, then try again.").format(name=app.name))
     if not drive_c(app.prefix).is_dir():
         raise InstallError(_("{name}'s Windows environment is missing.").format(name=app.name))
-    progress(running_installer_text(), 0.3)
+    if portable:
+        from . import portable as portable_programs
+        return portable_programs.add(app, installer, progress)
+    if not installer_args:
+        progress(running_installer_text(), 0.3)
     known = {os.path.normcase(p) for p in (app.exe, *(s["exe"] for s in app.shortcuts))}
-    return [c for c in _run_installer(app, installer, _installer_env(app), progress, stop)
+    return [c for c in _run_installer(app, installer, _installer_env(app), progress, stop,
+                                       installer_args)
             if os.path.normcase(str(c)) not in known]
 
 
 def discard(app: App) -> None:
     """Throw away a failed or cancelled install."""
+    from . import integration
     kill_prefix(app.prefix)
+    integration.forget_links(app)
+    unmark_installing(app)
     shutil.rmtree(app.prefix, ignore_errors=True)
 
 
@@ -708,10 +1065,14 @@ def _match_resolution(app: App) -> None:
 def launch_detached(app: App, exe: Optional[str] = None, args: Optional[list] = None,
                     user_args: bool = False, shortcut: int = -1) -> None:
     """Start the app (or another exe in its prefix) without waiting."""
-    from . import devices, placement, screens
+    from . import devices, extensions, patience, placement, screens
+    settle_proton(app)
     devices.apply_on_launch(app)
     screens.apply_auto(app)
     placement.start_watcher(app)
+    patience.start(app)
+    follow_update(app)
+    ext_env = extensions.on_launch(app)       # the user's own variables win
     target = exe or app.exe
     _trim_log(app.log_file)
     app.log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -721,7 +1082,8 @@ def launch_detached(app: App, exe: Optional[str] = None, args: Optional[list] = 
            *devices.win_args(app, args or [])]
     cwd = Path(target).parent if os.path.isabs(target) and Path(target).parent.is_dir() else None
     with open(app.log_file, "a") as log:
-        proc = subprocess.Popen(cmd, env=app_env(app, "run", launch=True, shortcut=shortcut),
+        proc = subprocess.Popen(cmd, env={**ext_env, **app_env(app, "run", launch=True,
+                                                         shortcut=shortcut)},
                                 cwd=cwd, stdin=subprocess.DEVNULL, stdout=log,
                                 stderr=subprocess.STDOUT, start_new_session=True)
     request_gamemode(app, proc.pid)
@@ -729,10 +1091,12 @@ def launch_detached(app: App, exe: Optional[str] = None, args: Optional[list] = 
 
 def exec_in_prefix(app: App, exe: str, args: list[str], shortcut: int = -1) -> None:
     """Become the umu-run process (no extra Python process left behind)."""
-    from . import devices, placement, screens
+    from . import devices, extensions, patience, placement, screens
     devices.apply_on_launch(app)
     screens.apply_auto(app)
     placement.start_watcher(app)
+    patience.start(app)
+    ext_env = extensions.on_launch(app)       # the user's own variables win
     _trim_log(app.log_file)
     app.log_file.parent.mkdir(parents=True, exist_ok=True)
     _match_resolution(app)
@@ -743,7 +1107,7 @@ def exec_in_prefix(app: App, exe: str, args: list[str], shortcut: int = -1) -> N
         os.chdir(Path(exe).parent)
     cmd = [*wrappers(app), umu_path() or "umu-run", exe, *args]
     request_gamemode(app, os.getpid())        # exec keeps the PID
-    os.execvpe(cmd[0], cmd, app_env(app, "run", launch=True, shortcut=shortcut))
+    os.execvpe(cmd[0], cmd, {**ext_env, **app_env(app, "run", launch=True, shortcut=shortcut)})
 
 
 def gamemode_available() -> bool:
@@ -830,6 +1194,8 @@ def schedule_rescan(app: App) -> None:
 def launch_shortcut(app: App, index: int, files: list[str]) -> None:
     """Used by the apps-menu entries."""
     from . import devices
+    follow_update(app)
+    settle_proton(app)
     schedule_rescan(app)
     exec_in_prefix(app, app.shortcut_exe(index),
                    _user_args(app) + devices.win_args(app, files), shortcut=index)

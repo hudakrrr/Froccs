@@ -138,6 +138,10 @@ cat > "$HOME/.local/share/mime/packages/froccs.xml" <<'EOF'
     <comment>Fröccs program export</comment>
     <glob pattern="*.froccs"/>
   </mime-type>
+  <mime-type type="application/x-froccs-extension">
+    <comment>Fröccs extension</comment>
+    <glob pattern="*.froccsext" weight="80"/>
+  </mime-type>
 </mime-info>
 EOF
 update-mime-database "$HOME/.local/share/mime" >/dev/null 2>&1 || true
@@ -153,9 +157,9 @@ Icon=$APP_ID
 Categories=System;Utility;
 StartupNotify=true
 StartupWMClass=$APP_ID
-MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-msi;application/x-ms-installer;application/x-froccs-export;
+MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-msi;application/x-ms-installer;application/x-froccs-export;application/x-froccs-extension;
 EOF
-xdg-mime default "$APP_ID.desktop" application/x-froccs-export 2>/dev/null || true
+xdg-mime default "$APP_ID.desktop" application/x-froccs-export application/x-froccs-extension 2>/dev/null || true
 update-desktop-database "$APPS" 2>/dev/null || true
 
 if [ -n "$OLD_VER" ] || [ -s "$HOME/.local/share/froccs/apps.json" ]; then

@@ -26,13 +26,15 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
-from . import (__version__, analyze, backup, core, devices, distro, fonts, health,  # noqa: E402
-               integration, maint, placement, proton, recipes, screens, updater)
+from . import (__version__, analyze, backup, core, devices, distro, extensions,  # noqa: E402
+               fonts, health, integration, maint, patience, placement, portable,
+               proton, recipes, screens, updater)
 from .i18n import _  # noqa: E402
-from .paths import APP_ID, EXPORT_SUFFIX, LOG_DIR, drive_c  # noqa: E402
+from .paths import APP_ID, EXPORT_SUFFIX, EXTENSION_SUFFIX, LOG_DIR, drive_c  # noqa: E402
 
 GRAPHICS = [("dxvk", "Vulkan (DXVK) - fastest, for 3D/CAD"),
             ("wined3d", "OpenGL (WineD3D) - most compatible for 2D tools")]
+GRAPHICS_SHORT = {_(t): t.split(" - ")[0] for _k, t in GRAPHICS}
 DLL_MODE_KEYS = list(core.DLL_MODES)
 PREP_WHY = ("Why: Fröccs builds two ready-made Windows environments once, one basic and "
             "one with .NET 4.8. Every program you add starts from an instant copy of one of "
@@ -84,7 +86,7 @@ def file_filter(name: str, patterns: list[str]) -> Gio.ListStore:
     return store
 
 
-def pick_file(parent, title, patterns, folder: Path | None, callback):
+def pick_file(parent, title, patterns, folder: Path | None, callback, cancelled=None):
     dlg = Gtk.FileDialog(title=title)
     if patterns:
         dlg.set_filters(file_filter(title, patterns))
@@ -95,6 +97,8 @@ def pick_file(parent, title, patterns, folder: Path | None, callback):
         try:
             f = d.open_finish(res)
         except GLib.Error:
+            if cancelled:
+                cancelled()
             return
         callback(Path(f.get_path()))
     dlg.open(parent, None, done)
@@ -141,6 +145,85 @@ def scale_row(value: int) -> Adw.SpinRow:
     r.set_subtitle(_("100 % = normal. Use 125 % or 150 % on laptop screens."))
     r.set_value(value)
     return r
+
+
+def combo_row(short: dict[str, str] | None = None, **kw) -> Adw.ComboRow:
+    """ComboRow that shows long choices in full. The normal one cuts them off
+    ("L…") as soon as the title or description needs the space. `short`:
+    {full text: what the closed row shows instead}."""
+    r = Adw.ComboRow(**kw)
+
+    def factory(in_list: bool) -> Gtk.SignalListItemFactory:
+        def setup(_f, item):
+            label = Gtk.Label(wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                              natural_wrap_mode=Gtk.NaturalWrapMode.WORD,
+                              xalign=0 if in_list else 1, max_width_chars=44 if in_list else 26)
+            if not in_list:
+                label.set_justify(Gtk.Justification.RIGHT)
+                label.set_lines(2)                 # a taller one doesn't fit the row
+                label.set_ellipsize(Pango.EllipsizeMode.END)
+                item.set_child(label)
+                return
+            label.set_hexpand(True)
+            box = Gtk.Box(spacing=12)
+            box.append(label)
+            box.append(Gtk.Image(icon_name="object-select-symbolic"))
+            item.set_child(box)
+
+        def show(item):                            # tick the chosen one
+            if box := item.get_child():
+                box.get_last_child().set_opacity(item.get_position() == r.get_selected())
+
+        def bind(_f, item):
+            text = item.get_item().get_string()
+            if not in_list:
+                item.get_child().set_tooltip_text(text)
+                text = (short or {}).get(text, text)
+                item.get_child().set_text(text)
+                item.get_child().set_width_chars(min(len(text), 22))
+                return
+            item.get_child().get_first_child().set_text(text)
+            show(item)
+            item.tick = r.connect("notify::selected", lambda *_a: show(item))
+
+        def unbind(_f, item):
+            if in_list:
+                r.disconnect(item.tick)
+
+        f = Gtk.SignalListItemFactory()
+        f.connect("setup", setup)
+        f.connect("bind", bind)
+        f.connect("unbind", unbind)
+        return f
+
+    r.set_factory(factory(False))
+    r.set_list_factory(factory(True))
+    return r
+
+
+def ntsync_button(toast, done) -> Gtk.Button:
+    """Turns NTSYNC on in the kernel; done() runs once it works."""
+    b = Gtk.Button(label=_("Turn on"), valign=Gtk.Align.CENTER)
+
+    def finished(ok):
+        b.set_sensitive(True)
+        if ok:
+            toast(_("NTSYNC is on. Restart open programs."))
+            done()
+
+    def failed(msg):
+        b.set_sensitive(True)
+        d = Adw.AlertDialog(heading=_("NTSYNC"), body=_(msg))      # too long for a toast
+        d.add_response("ok", _("OK"))
+        d.present(b)
+        if core.ntsync_available():
+            done()
+
+    def clicked(_b):
+        b.set_sensitive(False)
+        run_bg(core.enable_ntsync, finished, failed)
+    b.connect("clicked", clicked)
+    return b
 
 
 def warning_row(text: str) -> Adw.ActionRow:
@@ -190,20 +273,29 @@ class AddDialog(Adw.Dialog):
     """Options -> progress -> choose programs -> done.
     With `imported=(app, candidates)` it starts at the last step.
     With `target=app` the installer goes into that app's environment (for
-    example a mod manager next to a game) instead of a new one."""
+    example a mod manager next to a game) instead of a new one.
+    With `recipe` and no installer, Fröccs downloads the vendor's installer.
+    With `carry` (see portable.look), `installer` is a portable program or its folder."""
 
     def __init__(self, window: "MainWindow", installer: Path | None = None, imported=None,
-                 target: core.App | None = None):
+                 target: core.App | None = None, recipe: recipes.Recipe | None = None,
+                 carry: portable.Contents | None = None):
         super().__init__(title=_("Add software"), content_width=500, content_height=620)
         self.window, self.installer = window, installer
         self.target = target              # chosen in the options page
         self.into: core.App | None = None  # set when the install starts into an existing app
         self.apps = core.load_apps()
         self.app: core.App | None = None
-        self.recipe: recipes.Recipe | None = None
+        self.recipe = recipe
+        self.carry = carry
+        self.portable_row: Adw.SwitchRow | None = None
+        self.download_only = installer is None and recipe is not None
+        self.download_row: Adw.SwitchRow | None = None
+        if self.download_only:
+            self.installer = installer = Path(recipe.installer["file"])
         self.analysis: analyze.Analysis | None = None
         self.stop = threading.Event()
-        self.finished = False
+        self.finished = self.closed = False
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT)
         if installer:
@@ -221,15 +313,20 @@ class AddDialog(Adw.Dialog):
             self.app, cands = imported
             self.set_title(_("Import"))
             self._on_installed(cands, [])
+        elif self.download_only:
+            self._on_analyzed(analyze.Analysis())
         else:
-            run_bg(lambda: analyze.analyze(installer), self._on_analyzed)
+            main = carry.programs[0] if carry else installer
+            run_bg(lambda: analyze.analyze(main), self._on_analyzed)
 
     # -- page 1: options
     def _options_page(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
-        g = Adw.PreferencesGroup(description=_("Installer: {name}").format(name=self.installer.name))
+        g = Adw.PreferencesGroup(description=(
+            _("Portable program: {name}") if self.carry else _("Installer: {name}")).format(
+                name=self.installer.name))
         page.add(g)
-        self.into_row = Adw.ComboRow(
+        self.into_row = combo_row(
             title=_("Install into"),
             model=string_list([_("A new, separate environment")]
                               + [_("Next to {name}").format(name=a.name) for a in self.apps]))
@@ -239,8 +336,22 @@ class AddDialog(Adw.Dialog):
         if self.apps:
             g.add(self.into_row)
         self.name_row = Adw.EntryRow(title=_("Name in the apps menu"))
-        self.name_row.set_text(core.guess_name(self.installer))
+        self.name_row.set_text(self.recipe.installer.get("name", self.recipe.name)
+                               if self.download_only else core.guess_name(
+                                   self.carry.programs[0] if self.carry else self.installer))
         g.add(self.name_row)
+        if self.carry:
+            self.portable_info = row(
+                _("Copied into its own environment"),
+                _("{size} MB, {n} files. The original stays where it is.").format(
+                    size=max(1, self.carry.size >> 20), n=self.carry.files))
+            g.add(self.portable_info)
+        elif not self.download_only and self.installer.suffix.lower() == ".exe":
+            self.portable_row = Adw.SwitchRow(
+                title=_("This is a portable program"),
+                subtitle=_("It runs without installing. Fröccs copies it and adds it to the "
+                           "apps menu."))
+            g.add(self.portable_row)
         self.scale = scale_row(core.load_settings().get("default_scale", 100))
         detected = screen_scale(self.window)
         if detected and detected != 100:
@@ -263,7 +374,7 @@ class AddDialog(Adw.Dialog):
         self.dotnet_row = Adw.SwitchRow(
             title=_(".NET Framework 4.8"),
             subtitle=_("Needed by many engineering and business programs."))
-        self.gfx_row = Adw.ComboRow(title=_("Graphics"),
+        self.gfx_row = combo_row(title=_("Graphics"), short=GRAPHICS_SHORT,
                                     model=string_list([_(t) for _k, t in GRAPHICS]))
         exp.add_row(self.dotnet_row)
         exp.add_row(self.gfx_row)
@@ -317,7 +428,9 @@ class AddDialog(Adw.Dialog):
 
     def _on_analyzed(self, a: analyze.Analysis):
         self.analysis = a
-        self.recipe = recipes.find(self.installer.name, self.name_row.get_text())
+        if not self.download_only:
+            self.recipe = recipes.find(self.installer.name, self.name_row.get_text(),
+                                       self.carry.programs[0].name if self.carry else "")
         self.info_group.remove(self.checking)
         if self.recipe:
             r = row(_("Recognized: {name}").format(name=self.recipe.name),
@@ -325,6 +438,22 @@ class AddDialog(Adw.Dialog):
                     _("Known-good settings are applied automatically."), subtitle_lines=0)
             r.add_prefix(Gtk.Image(icon_name="emblem-ok-symbolic"))
             self.info_group.add(r)
+            full = self.recipe.installer
+            if full.get("name"):
+                self.name_row.set_text(full["name"])
+            if self.download_only and not self.recipe.payload(full["file"]):
+                self.info_group.add(row(
+                    _("Downloads the full installer"),
+                    _("About {size} MB, directly from the maker.").format(size=full["size_mb"])))
+            elif self.download_only or self.carry:
+                pass                               # it's here already
+            elif full and not self.recipe.is_full_installer(self.installer):
+                self.download_row = Adw.SwitchRow(
+                    title=_("Use the full installer instead (recommended)"),
+                    subtitle=_("The small web installer often fails under Wine. Fröccs downloads "
+                               "the full one from the maker, about {size} MB.")
+                    .format(size=full["size_mb"]), active=True)
+                self.info_group.add(self.download_row)
             if self.recipe.warning:
                 self.info_group.add(warning_row(_(self.recipe.warning)))
         name = self.recipe.name if self.recipe else self.name_row.get_text()
@@ -341,7 +470,8 @@ class AddDialog(Adw.Dialog):
         self.info_group.add(compat)
         what = a.kind
         fw = ", ".join(a.frameworks) if a.frameworks else _("nothing special detected")
-        self.info_group.add(row(_(what), _("Uses: {list}").format(list=fw)))
+        if not self.download_only:                 # nothing to analyse yet
+            self.info_group.add(row(_(what), _("Uses: {list}").format(list=fw)))
         for w in a.warnings:
             self.info_group.add(warning_row(_(w)))
         dotnet = self.recipe.dotnet if self.recipe else a.dotnet
@@ -403,29 +533,43 @@ class AddDialog(Adw.Dialog):
             return
         name = self.name_row.get_text().strip() or core.guess_name(self.installer)
         r = self.recipe
+        carry = self._is_portable()
         self.app = core.App(
             id=core.make_id(name), name=name, scale=int(self.scale.get_value()),
             dotnet=self.dotnet_row.get_active(),
             graphics=GRAPHICS[self.gfx_row.get_selected()][0],
-            dll_overrides=dict(r.dll_overrides) if r else {},
-            env=dict(r.env) if r else {},
-            file_types=[{"ext": e, "shortcut": -1} for e in (r.file_types if r else [])],
-            recipe=r.id if r else "")
-        verbs = tuple(r.verbs) if r else ()
-        edits = tuple(tuple(e) for e in r.registry) if r else ()
-        self.set_can_close(False)
+            **(r.app_settings() if r else {}))
+        fetch = self._wants_download()
+        self.set_can_close(fetch)              # closing cancels the download
         self.stack.set_visible_child_name("progress")
 
         def progress(text, frac):
             GLib.idle_add(self._on_progress, text, frac)
 
         def work():
-            return core.install(self.app, self.installer, progress, self.stop, verbs, edits)
+            installer = self.installer
+            if fetch:
+                installer = self._get_installer(r, progress)
+            if r:
+                self._get_proton(r, progress)
+            GLib.idle_add(self.set_can_close, False)
+            result = core.install(self.app, installer, progress, self.stop, portable=carry,
+                                  **(r.install_options(installer) if r else {}))
+            core.forget_installer(installer)
+            return result
 
         def failed(msg):
             core.discard(self.app)
-            self._on_error(msg)
+            if not self.closed:
+                self._on_error(msg)
         run_bg(work, lambda res: self._on_installed(*res), failed)
+
+    def _is_portable(self) -> bool:
+        return bool(self.carry or self.portable_row and self.portable_row.get_active())
+
+    def _wants_download(self) -> bool:
+        return not self._is_portable() and (self.download_only or bool(
+            self.download_row and self.download_row.get_active()))
 
     def _start_into(self, target: core.App):
         app = core.get_app(target.id)          # fresh copy: settings may have changed
@@ -442,16 +586,97 @@ class AddDialog(Adw.Dialog):
         def progress(text, frac):
             GLib.idle_add(self._on_progress, text, frac)
 
+        fetch, carry = self._wants_download(), self._is_portable()
+
         def work():
+            installer = self._get_installer(self.recipe, progress) if fetch else self.installer
             progress(_("Creating a restore point of {name}").format(name=app.name), 0.1)
             backup.maybe_auto_snapshot(app, "Before installing another program")
-            return core.install_into(app, self.installer, progress, self.stop), []
-        run_bg(work, lambda res: self._on_installed(*res), self._on_error)
+            args = self.recipe.installer_args(installer) if self.recipe else ()
+            return core.install_into(app, installer, progress, self.stop, args, carry), []
+
+        def failed(msg):
+            if not self.closed:
+                self._on_error(msg)
+        run_bg(work, lambda res: self._on_installed(*res), failed)
+
+    # -- when a download fails (these run in the worker thread)
+    def _get_installer(self, r: recipes.Recipe, progress) -> Path:
+        while True:
+            try:
+                return core.fetch_installer(r, progress, self.stop)
+            except proton.DownloadError as e:
+                choice = self._ask_download(_("The installer couldn't be downloaded"), str(e),
+                                            r.installer, ["*.exe", "*.msi"])
+                if isinstance(choice, Path):
+                    return choice
+
+    def _get_proton(self, r: recipes.Recipe, progress):
+        archive = None
+        while True:
+            try:
+                return r.prepare(self.app, progress, self.stop, archive)
+            except proton.DownloadError as e:
+                choice = self._ask_download(
+                    _("The program's own Proton version couldn't be added"), str(e), r.proton,
+                    ["*.tar.gz"], _("Use regular Proton"),
+                    _("Regular Proton may work too, but that isn't tested. You can change the "
+                      "version later in the program's settings."))
+                if choice == "other":
+                    return None                    # not pinned: the newest GE-Proton
+                archive = choice if isinstance(choice, Path) else None
+
+    def _ask_download(self, heading: str, error: str, info: dict, patterns: list[str],
+                      other: str = "", other_text: str = "") -> Path | str:
+        """What now? Returns the file the user picked, "retry" or "other"."""
+        answer: list = []
+        ready = threading.Event()
+
+        def reply(value):
+            answer.append(value)
+            ready.set()
+
+        def ask():
+            esc = GLib.markup_escape_text
+            body = esc(error) + "\n\n" + _(
+                "If you already have the file, choose it. You can also download it in a "
+                "browser or on another computer: {link}").format(
+                    link=f'<a href="{esc(info["url"])}">{esc(info["file"])}</a>')
+            if other_text:
+                body += "\n\n" + esc(other_text)
+            d = Adw.AlertDialog(heading=heading, body=body, body_use_markup=True)
+            d.add_response("cancel", _("Cancel"))
+            if other:
+                d.add_response("other", other)
+            d.add_response("file", _("Choose file…"))
+            d.add_response("retry", _("Try again"))
+            d.set_response_appearance("retry", Adw.ResponseAppearance.SUGGESTED)
+            d.set_default_response("retry")
+            d.set_close_response("cancel")
+
+            def on_resp(_d, resp):
+                if resp == "file":                 # nothing picked: ask again
+                    pick_file(self.window, info["file"], patterns, downloads_dir(), reply, ask)
+                elif resp == "cancel":
+                    self.stop.set()
+                    self.set_can_close(True)
+                    self.close()
+                    reply(resp)
+                else:
+                    reply(resp)
+            d.connect("response", on_resp)
+            d.present(self.window)
+
+        GLib.idle_add(ask)
+        ready.wait()
+        if answer[0] == "cancel":
+            raise core.InstallError(_("Download cancelled"))
+        return answer[0]
 
     def _on_progress(self, text, frac):
         self.status.set_text(text)
         self.bar.set_fraction(frac)
-        self.done_btn.set_visible(text == core.running_installer_text())
+        self.done_btn.set_visible(core.asks_if_finished(text))
 
     def _on_error(self, msg):
         self.set_can_close(True)
@@ -523,6 +748,8 @@ class AddDialog(Adw.Dialog):
         self.close()
 
     def _on_closed(self, *_a):
+        self.closed = True
+        self.stop.set()
         if self.into:
             return                                     # never throw away an existing app
         if self.app and not self.finished and not core.get_app(self.app.id):
@@ -649,7 +876,7 @@ class SettingsDialog(Adw.PreferencesDialog):
             if cur and cur not in keys:
                 keys.append(cur)
                 labels.append(_("{name} (not connected now)").format(name=cur))
-            r = Adw.ComboRow(title=title if len(entries) > 1 else _("Keep windows on"),
+            r = combo_row(title=title if len(entries) > 1 else _("Keep windows on"),
                              model=string_list(labels))
             r.set_selected(keys.index(cur))
             if self.app.wayland:
@@ -764,7 +991,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.port_rows = {}
         for n in range(1, 5):
             name = f"COM{n}"
-            cr = Adw.ComboRow(title=name, model=string_list(labels))
+            cr = combo_row(title=name, model=string_list(labels))
             cur = self.app.com_ports.get(name)
             paths = [p for p, _d in self.devs]
             if cur in paths:
@@ -879,7 +1106,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         latest = proton.newest_ge()
         labels = ([_("Newest (currently {name})").format(name=latest or "GE-Proton")]
                   + [proton.label(n) for n in self.builds])
-        self.proton_row = Adw.ComboRow(
+        self.proton_row = combo_row(
             title=_("Proton version"),
             subtitle=_("Pin a version so updates can't break a working program. "
                        "Valve's own builds installed in Steam are listed too."),
@@ -887,18 +1114,40 @@ class SettingsDialog(Adw.PreferencesDialog):
         if self.app.proton in self.builds:
             self.proton_row.set_selected(self.builds.index(self.app.proton) + 1)
         g.add(self.proton_row)
-        self.gfx = Adw.ComboRow(title=_("Graphics"),
+        self.gfx = combo_row(title=_("Graphics"), short=GRAPHICS_SHORT,
                                 model=string_list([_(t) for _k, t in GRAPHICS]))
         self.gfx.set_selected([k for k, _t in GRAPHICS].index(self.app.graphics)
                               if self.app.graphics in dict(GRAPHICS) else 0)
         g.add(self.gfx)
         self.ntsync = Adw.SwitchRow(
             title=_("NTSYNC"),
-            subtitle=_("Faster for heavy, multi-threaded programs.") if core.ntsync_available()
-            else _("Not available: see the health check."))
+            subtitle=_("Faster for heavy, multi-threaded programs."))
         self.ntsync.set_active(self.app.ntsync)
-        self.ntsync.set_sensitive(core.ntsync_available())
         g.add(self.ntsync)
+        if not core.ntsync_available():
+            self.ntsync.set_visible(False)
+            off = row(_("NTSYNC"), _("Makes heavy, multi-threaded programs faster. It's off on "
+                                     "this computer."), subtitle_lines=0)
+
+            def ready():
+                off.set_visible(False)
+                self.ntsync.set_visible(True)
+                self.ntsync.set_active(True)
+            off.add_suffix(ntsync_button(lambda t: self.add_toast(Adw.Toast(title=t)), ready))
+            g.add(off)
+        self.patient = Adw.SwitchRow(
+            title=_("Loads slowly"),
+            subtitle=_("While it runs, GNOME waits a minute before asking whether a "
+                       "program that isn't responding should be closed."))
+        self.patient.set_active(self.app.patient)
+        g.add(self.patient)
+        self.ext_switches: dict[str, Adw.SwitchRow] = {}
+        ext = extensions.for_app(self.app)
+        for o in ext.options if ext else ():
+            sw = Adw.SwitchRow(title=_(o["title"]), subtitle=_(o.get("subtitle", "")),
+                               active=ext.option(self.app, o["key"]))
+            self.ext_switches[o["key"]] = sw
+            g.add(sw)
         self.wayland = Adw.SwitchRow(
             title=_("Native Wayland (experimental)"),
             subtitle=_("Sharper on scaled screens, but some programs break."))
@@ -992,7 +1241,7 @@ class SettingsDialog(Adw.PreferencesDialog):
             self.dll_group.remove(r)
         self.dll_rows = []
         for dll, mode in sorted(self.app.dll_overrides.items()):
-            cr = Adw.ComboRow(title=dll, use_markup=False,
+            cr = combo_row(title=dll, use_markup=False,
                               model=string_list([_(m) for m in DLL_MODE_KEYS]))
             cr.set_selected(DLL_MODE_KEYS.index(mode) if mode in DLL_MODE_KEYS else 0)
             cr.connect("notify::selected", lambda r, _p, d=dll:
@@ -1148,6 +1397,8 @@ class SettingsDialog(Adw.PreferencesDialog):
         a.proton = self.builds[sel - 1] if sel > 0 else ""
         a.graphics = GRAPHICS[self.gfx.get_selected()][0]
         a.ntsync = self.ntsync.get_active()
+        a.patient = self.patient.get_active()
+        a.options = {**a.options, **{k: s.get_active() for k, s in self.ext_switches.items()}}
         a.wayland = self.wayland.get_active()
         a.debug = self.debug.get_active()
         a.gamemode = self.gamemode.get_active()
@@ -1360,7 +1611,6 @@ class HealthDialog(Adw.Dialog):
         spin = row(_("Checking…"))
         spin.add_prefix(spinner())
         self.group.add(spin)
-        self.spin = spin
         view = Adw.ToolbarView()
         view.add_top_bar(Adw.HeaderBar())
         self.toasts = Adw.ToastOverlay(child=self.page)
@@ -1368,11 +1618,19 @@ class HealthDialog(Adw.Dialog):
         self.set_child(view)
         run_bg(health.run_checks, self._show)
 
+    def _again(self):
+        run_bg(health.run_checks, self._show)
+
     def _show(self, checks):
-        self.group.remove(self.spin)
+        self.page.remove(self.group)
+        self.group = Adw.PreferencesGroup()
+        self.page.add(self.group)
         for c in checks:
             r = row(_(c.title), _(c.detail), subtitle_lines=0)
             r.add_prefix(Gtk.Image(icon_name=self.ICONS[c.status]))
+            if c.ntsync:
+                r.add_suffix(ntsync_button(
+                    lambda t: self.toasts.add_toast(Adw.Toast(title=t)), self._again))
             if c.fix:
                 b = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER,
                                css_classes=["flat"], tooltip_text=c.fix)
@@ -1389,7 +1647,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
         super().__init__(title=_("Preferences"))
         self.window = window
         s = core.load_settings()
-        page = Adw.PreferencesPage()
+        page = Adw.PreferencesPage(title=_("General"),
+                                   icon_name="preferences-system-symbolic")
         g = Adw.PreferencesGroup(title=_("New programs"))
         self.scale = scale_row(s["default_scale"])
         self.scale.set_title(_("Default display scaling"))
@@ -1426,7 +1685,7 @@ class PreferencesDialog(Adw.PreferencesDialog):
         page.add(p)
         lg = Adw.PreferencesGroup()
         self.langs = ["auto", "en", "hu"]
-        self.lang = Adw.ComboRow(title=_("Language"),
+        self.lang = combo_row(title=_("Language"),
                                  subtitle=_("Takes effect after restarting Fröccs."),
                                  model=string_list([_("Automatic (system language)"),
                                                     "English", "Magyar"]))
@@ -1435,7 +1694,68 @@ class PreferencesDialog(Adw.PreferencesDialog):
         lg.add(self.lang)
         page.add(lg)
         self.add(page)
+        self.ext_page = Adw.PreferencesPage(title=_("Extensions"), name="extensions",
+                                            icon_name="application-x-addon-symbolic")
+        self.ext_group: Adw.PreferencesGroup | None = None
+        self.fill_extensions()
+        self.add(self.ext_page)
         self.connect("closed", self._save)
+
+    # ---- extensions
+    def fill_extensions(self):
+        if self.ext_group:
+            self.ext_page.remove(self.ext_group)
+        g = self.ext_group = Adw.PreferencesGroup(
+            title=_("Extensions"),
+            description=_("Add support for one big program, such as Autodesk Fusion. "
+                          "Extensions are separate downloads, so you only have what you use."))
+        add = Gtk.Button(child=Adw.ButtonContent(icon_name="list-add-symbolic",
+                                                 label=_("Add extension…")),
+                         valign=Gtk.Align.CENTER)
+        add.connect("clicked", lambda *_a: pick_file(
+            self.window, _("Choose an extension"), [f"*{EXTENSION_SUFFIX}"], downloads_dir(),
+            self.window.add_extension))
+        g.set_header_suffix(add)
+        exts = extensions.load_all()
+        for e in exts:
+            r = row(f"{e.name} {e.version}", _(e.description), subtitle_lines=0)
+            for rec in recipes.load_all():
+                if rec.folder == e.recipe_dir and rec.installer:
+                    b = Gtk.Button(label=_("Install"), valign=Gtk.Align.CENTER,
+                                   tooltip_text=rec.installer.get("name", rec.name))
+                    b.connect("clicked", lambda _b, i=rec.id: self._get_program(i))
+                    r.add_suffix(b)
+            rm = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                            css_classes=["flat"], tooltip_text=_("Remove"))
+            rm.connect("clicked", lambda _b, x=e: self._remove_extension(x))
+            r.add_suffix(rm)
+            g.add(r)
+        if not exts:
+            g.add(row(_("No extensions yet"),
+                      _("Download a .froccsext file, then add it here or drop it on the "
+                        "Fröccs window."), subtitle_lines=0))
+        self.ext_page.add(g)
+
+    def _get_program(self, recipe_id: str):
+        self.close()
+        self.window.get_program(recipe_id)
+
+    def _remove_extension(self, e):
+        d = Adw.AlertDialog(
+            heading=_("Remove {name}?").format(name=e.name),
+            body=_("Programs installed with it stay, but lose the extras the extension "
+                   "gives them."))
+        d.add_response("cancel", _("Cancel"))
+        d.add_response("remove", _("Remove"))
+        d.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_resp(_d, resp):
+            if resp == "remove":
+                extensions.remove(e.id)
+                self.fill_extensions()
+                self.window.fill_menu()
+        d.connect("response", on_resp)
+        d.present(self)
 
     def _save(self, *_a):
         s = core.load_settings()
@@ -1482,7 +1802,13 @@ class MainWindow(Adw.ApplicationWindow):
         header.pack_start(self.prep_btn)
 
         menu = Gio.Menu()
+        self.get_menu = Gio.Menu()                  # programs from extensions
+        self.fill_menu()
         sec1 = Gio.Menu()
+        carry = Gio.Menu()
+        carry.append(_("From a folder…"), "win.portable-folder")
+        carry.append(_("From a single .exe…"), "win.portable-file")
+        sec1.append_submenu(_("Add a portable program"), carry)
         sec1.append(_("Import a Fröccs file…"), "win.import-file")
         sec1.append(_("Import an existing Wine or Steam folder…"), "win.import-folder")
         sec1.append(_("Update Fröccs from a file…"), "win.update-file")
@@ -1492,6 +1818,7 @@ class MainWindow(Adw.ApplicationWindow):
         sec2.append(_("Health check"), "win.health")
         sec2.append(_("Preferences"), "win.prefs")
         sec2.append(_("About Fröccs"), "win.about")
+        menu.append_section(None, self.get_menu)
         menu.append_section(None, sec1)
         menu.append_section(None, sec2)
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
@@ -1561,13 +1888,15 @@ class MainWindow(Adw.ApplicationWindow):
                          ("export", self.a_export), ("stop", self.a_stop),
                          ("install-into", self.a_install_into),
                          ("launch-entry", self.a_launch_entry),
-                         ("fonts", self.a_fonts),
+                         ("fonts", self.a_fonts), ("get-program", self.a_get_program),
                          ("log", self.a_log), ("remove", self.a_remove)):
             act = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
             act.connect("activate", cb)
             self.add_action(act)
         for name, cb in (("import-file", self.a_import_file),
                          ("import-folder", self.a_import_folder),
+                         ("portable-folder", self.a_portable_folder),
+                         ("portable-file", self.a_portable_file),
                          ("proton", lambda *_a: ProtonDialog(self).present(self)),
                          ("health", lambda *_a: HealthDialog(self).present(self)),
                          ("disk", lambda *_a: DiskDialog(self).present(self)),
@@ -1588,6 +1917,14 @@ class MainWindow(Adw.ApplicationWindow):
         run_bg(updater.find_update, self._offer_update)
 
     # -- helpers
+    def fill_menu(self):
+        self.get_menu.remove_all()
+        for r in recipes.load_all():
+            if r.installer:
+                self.get_menu.append(
+                    _("Install {name}…").format(name=r.installer.get("name", r.name)),
+                    f"win.get-program::{r.id}")
+
     def toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=text))
         return False
@@ -1611,6 +1948,7 @@ class MainWindow(Adw.ApplicationWindow):
     @staticmethod
     def _rescan_all():
         """Keep login links and file types current (apps add/move them on update)."""
+        patience.clean_up()
         for app in core.load_apps():
             try:
                 if integration.rescan(app):
@@ -1741,18 +2079,90 @@ class MainWindow(Adw.ApplicationWindow):
 
     def open_file(self, path: Path):
         """Entry point for the file chooser, drag & drop and “Open with Fröccs”."""
-        if path.suffix.lower() == EXPORT_SUFFIX:
+        if path.is_dir():
+            self.add_portable(path)
+        elif path.suffix.lower() == EXPORT_SUFFIX:
             self.import_file(path)
+        elif path.suffix.lower() == EXTENSION_SUFFIX:
+            self.add_extension(path)
         elif path.suffix.lower() in (".exe", ".msi"):
             AddDialog(self, path).present(self)
         else:
             self.toast(_("That's not a Windows program (.exe or .msi)"))
+
+    def a_portable_folder(self, *_a):
+        pick_folder(self, _("Choose the program's folder"), self.add_portable, downloads_dir())
+
+    def a_portable_file(self, *_a):
+        pick_file(self, _("Choose the program"), ["*.exe"], downloads_dir(), self.add_portable)
+
+    def add_portable(self, source: Path):
+        if core.missing_dependencies()[0]:
+            self.toast(_("Install umu-launcher first (see the bar at the top)"))
+            return
+        run_bg(lambda: portable.look(source),              # a big folder takes a moment
+               lambda found: AddDialog(self, source, carry=found).present(self), self.toast)
 
     def _on_drop(self, _target, value, _x, _y):
         if isinstance(value, Gio.File) and value.get_path():
             self.open_file(Path(value.get_path()))
             return True
         return False
+
+    def add_extension(self, path: Path):
+        """Preferences → Extensions, drag & drop, or double-click on the file."""
+        parent = self.get_visible_dialog() or self
+        try:
+            new = extensions.read(path)
+        except extensions.ExtensionError as e:
+            d = Adw.AlertDialog(heading=_("Can't add this extension"), body=str(e))
+            d.add_response("ok", _("OK"))
+            d.present(parent)
+            return
+        old = extensions.get(new.id)
+        d = Adw.AlertDialog(
+            heading=(_("Update {name}?") if old else _("Add {name}?")).format(name=new.name),
+            body=_(new.description) + "\n\n" + _(
+                "Version {version}, by {author}. An extension can do anything your own "
+                "programs can, so only add ones from a source you trust.").format(
+                    version=new.version, author=new.author or "?"))
+        d.add_response("cancel", _("Cancel"))
+        d.add_response("add", _("Update") if old else _("Add"))
+        d.set_response_appearance("add", Adw.ResponseAppearance.SUGGESTED)
+
+        def done(ext):
+            self.fill_menu()
+            if isinstance(parent, PreferencesDialog):
+                parent.fill_extensions()
+            self.toast(_("{name} added").format(name=ext.name))
+            rec = next((r for r in recipes.load_all()
+                        if r.folder == ext.recipe_dir and r.installer), None)
+            if rec and not old:
+                self._offer_program(rec, parent)
+
+        def on_resp(_d, resp):
+            if resp == "add":
+                self.toast(_("Adding {name}").format(name=new.name) + "…")
+                run_bg(lambda: extensions.install(path), done, self.toast)
+        d.connect("response", on_resp)
+        d.present(parent)
+
+    def _offer_program(self, rec, parent):
+        name = rec.installer.get("name", rec.name)
+        d = Adw.AlertDialog(
+            heading=_("Install {name} now?").format(name=name),
+            body=_("You can also do it later from the ☰ menu."))
+        d.add_response("later", _("Later"))
+        d.add_response("install", _("Install"))
+        d.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+
+        def on_resp(_d, resp):
+            if resp == "install":
+                if parent is not self:
+                    parent.close()
+                self.get_program(rec.id)
+        d.connect("response", on_resp)
+        d.present(parent)
 
     def a_import_file(self, *_a):
         pick_file(self, _("Choose a Fröccs file"), [f"*{EXPORT_SUFFIX}"], None,
@@ -1843,6 +2253,17 @@ class MainWindow(Adw.ApplicationWindow):
                 else _("Starting the program…")))
         pick_file(self, _("Run a program in this app's environment"), ["*.exe", "*.msi"],
                   drive_c(app.prefix), chosen)
+
+    def a_get_program(self, _a, param):
+        self.get_program(param.get_string())
+
+    def get_program(self, recipe_id: str):
+        """Download a program's installer and install it."""
+        if core.missing_dependencies()[0]:
+            self.toast(_("Install umu-launcher first (see the bar at the top)"))
+            return
+        if recipe := recipes.get(recipe_id):
+            AddDialog(self, recipe=recipe).present(self)
 
     def a_link(self, _a, param):
         """Fallback when the browser can't hand the login link over by itself."""

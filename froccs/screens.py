@@ -14,6 +14,12 @@ and then stretches them up itself (bigger but slightly blurry). If Windows
 scaling were 125 % on top of that, everything would be 125 % x 125 % = too
 big. Only when the "xwayland-native-scaling" feature is on does GNOME hand
 X11 apps the real pixels and expect them to scale themselves.
+
+GNOME 51 always works that way, but only with whole numbers: on a 1920x1080
+screen at 125 %, X11 apps see 3072x1728 (scale 2) and GNOME shrinks the result
+to fit. An app at Windows' 125 % would then look like 78 %. So we measure how
+much too big the X11 screen is (x11_oversize, here 1.6) and write 125 % x 1.6 =
+200 % into Windows. The percentage in Fröccs is always the size you really see.
 """
 from __future__ import annotations
 
@@ -126,10 +132,61 @@ def desktop_scales_x11_apps() -> bool:
         return True
 
 
+def _gnome_ratio() -> Optional[float]:
+    """X11 pixels per real pixel (along one side) on GNOME's main screen:
+    1.0 = X11 apps get the real pixels, below 1 = GNOME stretches them,
+    above 1 = GNOME shrinks them. None if it can't be measured."""
+    if not _wayland() or "gnome" not in _desktop():
+        return None
+    try:
+        from . import placement
+        Gio = _gio()
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+                            "org.gnome.Mutter.DisplayConfig", "GetCurrentState", None, None,
+                            Gio.DBusCallFlags.NONE, 2000, None)
+        _serial, monitors, logical, _props = res.unpack()
+        main = next((lm for lm in logical if lm[4]), logical[0])
+        connector = main[5][0][0]
+        modes = next(m[1] for m in monitors if m[0][0] == connector)
+        mode = next(m for m in modes if m[6].get("is-current"))
+        mons = placement.monitors()
+        x11 = (next((m for m in mons if m.name == connector), None)
+               or next((m for m in mons if m.primary), None) or mons[0])
+        # Areas, so a rotated screen (width and height swapped) works too.
+        ratio = ((x11.width * x11.height) / (mode[1] * mode[2])) ** 0.5
+        return ratio if 0.2 < ratio < 5 else None
+    except Exception:
+        return None
+
+
+def x11_oversize(app) -> float:
+    """How much bigger Windows' scaling must be to look right (1.0 = as is)."""
+    if app.wayland:
+        return 1.0                        # doesn't go through X11
+    ratio = _gnome_ratio()
+    return ratio if ratio and ratio > 1.01 else 1.0
+
+
+def windows_percent(app) -> int:
+    """The scaling to write into Windows so the program looks app.scale % big."""
+    return round(app.scale * x11_oversize(app))
+
+
+def is_applied(app) -> bool:
+    """Does the prefix have the right scaling? (1 % off is only rounding.)"""
+    from . import core
+    want = windows_percent(app)
+    return all(v is not None and abs(v - want) <= 1 for v in core.read_scale(app).values())
+
+
 def auto_percent(app) -> Optional[int]:
     """The scaling Fröccs would use right now, or None if unknown."""
-    if not app.wayland and desktop_scales_x11_apps():
-        return 100                        # the desktop already enlarges the window
+    if not app.wayland:
+        ratio = _gnome_ratio()
+        stretched = ratio < 0.99 if ratio else desktop_scales_x11_apps()
+        if stretched:
+            return 100                    # the desktop already enlarges the window
     scale = primary_scale()
     if scale is None:
         return None
@@ -137,16 +194,18 @@ def auto_percent(app) -> Optional[int]:
 
 
 def apply_auto(app) -> bool:
-    """Before a launch: switch the prefix to the screen's scaling if needed."""
-    if not getattr(app, "scale_auto", False):
-        return False
+    """Before a launch: give the prefix the right scaling if it differs, because
+    the setting follows the screen, or the screen or desktop has changed."""
     from . import core
-    pct = auto_percent(app)
+    pct = auto_percent(app) if getattr(app, "scale_auto", False) else app.scale
     if pct is None or core.is_running(app):
         return False
-    if all(v == pct for v in core.read_scale(app).values()):
-        return False
+    changed = pct != app.scale
     app.scale = pct
+    if is_applied(app):
+        if changed:
+            core.upsert_app(app)
+        return False
     core.apply_scale(app)
     core.upsert_app(app)
     return True

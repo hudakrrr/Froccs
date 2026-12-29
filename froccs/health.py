@@ -8,7 +8,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 
-from . import core, devices, distro, integration, proton
+from . import core, devices, distro, extensions, integration, proton, screens
 from .i18n import _
 from .paths import DATA_DIR
 
@@ -21,6 +21,7 @@ class Check:
     title: str
     detail: str
     fix: str = ""        # a command to copy, if there is one
+    ntsync: bool = False # the window shows a button that turns NTSYNC on
 
 
 def _cmd(args: list[str]) -> str:
@@ -62,7 +63,7 @@ def run_checks() -> list[Check]:
         out.append(Check(WARN, "NTSYNC", "Kernel module not loaded (optional, makes heavy "
                          "programs faster).",
                          "sudo modprobe ntsync && echo ntsync | sudo tee "
-                         "/etc/modules-load.d/ntsync.conf"))
+                         "/etc/modules-load.d/ntsync.conf", ntsync=True))
 
     _required, optional = core.missing_dependencies()
     out.append(Check(OK, "Program icons", "icoutils installed") if not optional else
@@ -145,8 +146,7 @@ def run_checks() -> list[Check]:
 
     for app in core.load_apps():
         if not core.is_running(app):
-            values = core.read_scale(app)
-            if any(v != app.scale for v in values.values()):
+            if not screens.is_applied(app):
                 out.append(Check(WARN, _("{name}: display scaling").format(name=app.name),
                                  _("Set to {pct} % in Fröccs, but not applied inside the "
                                    "program's Windows environment.").format(pct=app.scale),
@@ -158,4 +158,4 @@ def run_checks() -> list[Check]:
                                  "Your browser won't send login links to this program. "
                                  "Open its Settings → Advanced → Scan again.",
                                  f"froccs links {app.id}"))
-    return out
+    return out + [Check(*c) for c in extensions.health()]

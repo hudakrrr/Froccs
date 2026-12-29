@@ -35,12 +35,36 @@ cd froccs
 ./install.sh                         # run WITHOUT sudo; updates keep your programs
 ```
 
+## Extensions
+
+An extension adds support for a program that needs its own Proton build, extra files
+or a helper.
+
+1. Download the extension, a `.froccsext` file.
+2. ☰ → **Preferences → Extensions → Add extension…** (or double-click the file,
+   or drop it on the window).
+3. Fröccs offers to install the program right away. Later: ☰ → *Install …*.
+
+Available: [Autodesk Fusion](https://github.com/hudakrrr/froccs-fusion-extension). For a
+SpaceMouse Pro Wireless there is a separate
+[driver](https://github.com/hudakrrr/froccs-spacemouse).
+
+An extension can contain program code that runs with your rights, so only add
+ones you trust. Command line: `froccs ext`, `froccs ext add <file>`,
+`froccs ext remove <id>`, `froccs get <program>`. How to make one: see the top of
+`froccs/extensions.py`.
+
 ## Use
 
 - **Add software:** the + button, drag an installer onto the window, or
   right-click an .exe/.msi → *Open with Fröccs*.
+- **Portable programs** (no installer): ☰ → *Add a portable program* → a folder
+  with the program and its files, or a single .exe. Dropping a folder on the
+  window works too. Fröccs copies it to `C:\Portable` of its own environment, so
+  the original isn't touched. In a terminal: `froccs add FOLDER`, or
+  `froccs add --portable FILE.exe`.
 - Fröccs **analyses the installer** (.NET? WPF? drivers?) and **recognises
-  known software** (Fusion, AutoCAD/Inventor, CODESYS, CX-One, TIA Portal) to
+  known software** (AutoCAD/Inventor, CODESYS, CX-One, TIA Portal) to
   pick the right settings. You only choose the name and the scaling. Advanced
   lets you override the guess.
 - After installing, tick which programs go in your apps menu. The first one is
@@ -123,6 +147,20 @@ original keeps working) · Proton versions (download newest GE-Proton, delete
 unused ones) · Health check · Preferences (default scaling, background
 preparation, automatic restore points, install-speed options, language).
 
+## New in 0.7
+
+- Extensions. Fusion support moved into one.
+- Portable programs, from a folder or a single .exe.
+- Browser sign-in works while the installer is still running.
+- .NET programs see Windows 10 instead of 7. Existing environments are repaired.
+- If an installer or Proton can't be downloaded, you can pick a file or use the
+  regular Proton (`--proton-file`, `--regular-proton`).
+- *Turn on* button for NTSYNC when the kernel module isn't loaded.
+- *Loads slowly* (Settings → Advanced): GNOME waits a minute before offering to
+  close a program that doesn't respond.
+- Fixed: scaling on GNOME 51 with a scaled screen, programs that update into a new
+  folder, .NET programs after changing the Proton version, cut-off drop-downs.
+
 ## New in 0.4
 
 - **Automatic scaling** (Settings → General → *Match my screen automatically*):
@@ -171,6 +209,7 @@ import | doctor | links | url | refresh | remove | screens` (see `froccs --help`
 
 Files live in `~/.local/share/froccs/` (prefixes, templates, snapshots,
 logs). Recipes are JSON files in `froccs/recipes/`, easy to add to.
+Extensions are in `~/.local/share/froccs/extensions/`.
 
 ## License
 

@@ -23,7 +23,14 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
+from .i18n import _
 from .paths import COMPAT_TOOLS, HOME
+
+
+class DownloadError(RuntimeError):
+    """Something couldn't be downloaded. The user may have the file already,
+    so the caller can offer to pick it (see gui.AddDialog._ask_download)."""
+
 
 GE_API = "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest"
 
@@ -110,7 +117,9 @@ def path_of(name: str) -> Optional[Path]:
 
 
 def newest_ge() -> Optional[str]:
-    ge = sorted((n for n in _local_builds() if n.startswith("GE-Proton")),
+    # Only the official names (GE-Proton11-16): builds an extension brought for
+    # one program are used only where they are pinned.
+    ge = sorted((n for n in _local_builds() if re.match(r"GE-Proton\d+-\d+", n)),
                 key=_version_key, reverse=True)
     return ge[0] if ge else None
 
@@ -146,6 +155,50 @@ def latest_release() -> dict:
             "size": tar["size"]}
 
 
+def _fetch(url: str, dest: Path, digest, size: int, progress, stop=None) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": "Fröccs"})
+    try:
+        source = urllib.request.urlopen(req, timeout=60)
+    except OSError as e:
+        raise DownloadError(_("Download failed: {error}").format(
+            error=getattr(e, "reason", e))) from e
+    with source as r, open(dest, "wb") as f:
+        total = int(r.headers.get("Content-Length") or size or 0)
+        done = 0
+        while True:
+            try:
+                chunk = r.read(1 << 20)
+            except OSError as e:
+                raise DownloadError(_("Download failed: {error}").format(error=e)) from e
+            if not chunk:
+                break
+            if stop is not None and stop.is_set():
+                raise RuntimeError(_("Download cancelled"))
+            f.write(chunk)
+            digest.update(chunk)
+            done += len(chunk)
+            if total:
+                progress(f"{done >> 20} / {total >> 20} MB", 0.9 * done / total)
+        if r.headers.get("Content-Length") and done != total:
+            raise DownloadError(_("The download was cut off. Please try again."))
+
+
+def _unpack(archive: Path, name: str, tmp: Path) -> None:
+    with tarfile.open(archive) as t:
+        if hasattr(tarfile, "tar_filter"):
+            t.extractall(tmp / "x", filter="tar")   # blocks unsafe paths
+        else:                                       # older Python: check by hand
+            root = (tmp / "x").resolve()
+            for m in t.getmembers():
+                if not (root / m.name).resolve().is_relative_to(root):
+                    raise RuntimeError(f"Unsafe path in archive: {m.name}")
+            t.extractall(tmp / "x")
+    top = next((tmp / "x").iterdir())
+    if not (top / "proton").is_file():
+        raise RuntimeError("No Proton build in the archive.")
+    shutil.move(str(top), COMPAT_TOOLS / name)
+
+
 def download(release: dict, progress: Callable[[str, float], None]) -> str:
     """Download + verify + unpack a GE-Proton release. Returns its name."""
     COMPAT_TOOLS.mkdir(parents=True, exist_ok=True)
@@ -155,16 +208,7 @@ def download(release: dict, progress: Callable[[str, float], None]) -> str:
         tmp = Path(tmp)
         archive = tmp / "proton.tar.gz"
         h = hashlib.sha512()
-        req = urllib.request.Request(release["url"], headers={"User-Agent": "Fröccs"})
-        with urllib.request.urlopen(req, timeout=60) as r, open(archive, "wb") as f:
-            total = int(r.headers.get("Content-Length") or release.get("size") or 0)
-            done = 0
-            while chunk := r.read(1 << 20):
-                f.write(chunk)
-                h.update(chunk)
-                done += len(chunk)
-                if total:
-                    progress(f"{done >> 20} / {total >> 20} MB", 0.9 * done / total)
+        _fetch(release["url"], archive, h, release.get("size") or 0, progress)
         if release.get("sha_url"):
             req = urllib.request.Request(release["sha_url"], headers={"User-Agent": "Fröccs"})
             with urllib.request.urlopen(req, timeout=20) as r:
@@ -172,19 +216,49 @@ def download(release: dict, progress: Callable[[str, float], None]) -> str:
             if expected.lower() != h.hexdigest():
                 raise RuntimeError("Download is damaged (checksum mismatch). Try again.")
         progress("Unpacking", 0.92)
-        with tarfile.open(archive) as t:
-            if hasattr(tarfile, "tar_filter"):
-                t.extractall(tmp / "x", filter="tar")   # blocks unsafe paths
-            else:                                       # older Python: check by hand
-                root = (tmp / "x").resolve()
-                for m in t.getmembers():
-                    if not (root / m.name).resolve().is_relative_to(root):
-                        raise RuntimeError(f"Unsafe path in archive: {m.name}")
-                t.extractall(tmp / "x")
-        top = next((tmp / "x").iterdir())
-        shutil.move(str(top), COMPAT_TOOLS / release["name"])
+        _unpack(archive, release["name"], tmp)
     progress("Done", 1.0)
     return release["name"]
+
+
+def add_build(info: dict, archive: Optional[Path], progress: Callable[[str, float], None],
+              stop=None) -> str:
+    """The Proton build an extension brings for its program: from `archive`
+    (inside the extension, or picked by the user) or its download address. The checksum in the
+    recipe must match either way. Returns its name."""
+    name = info["name"]
+    if not re.fullmatch(r"[\w.-]+", name) or name.startswith("."):
+        raise RuntimeError("Bad Proton name")
+    if (COMPAT_TOOLS / name / "proton").exists():
+        return name
+    COMPAT_TOOLS.mkdir(parents=True, exist_ok=True)
+
+    def show(text, frac):
+        progress(_("Getting the program's own Proton version") + "\n" + text, frac)
+
+    with tempfile.TemporaryDirectory(dir=COMPAT_TOOLS.parent) as tmp:
+        tmp = Path(tmp)
+        h = hashlib.sha256()
+        show("", 0.0)
+        if archive:
+            try:
+                with open(archive, "rb") as f:
+                    while chunk := f.read(1 << 20):
+                        h.update(chunk)
+            except OSError as e:
+                raise DownloadError(str(e)) from e
+            if h.hexdigest() != info["sha256"].lower():
+                raise DownloadError(_("{file} isn't the right file, or it's damaged. "
+                                      "{wanted} is needed.").format(
+                                          file=archive.name, wanted=info["file"]))
+        else:
+            archive = tmp / "proton.tar.gz"
+            _fetch(info["url"], archive, h, info.get("size_mb", 0) << 20, show, stop)
+        if h.hexdigest() != info["sha256"].lower():
+            raise DownloadError(_("The Proton version is damaged (checksum mismatch). Try again."))
+        show(_("Unpacking"), 0.92)
+        _unpack(archive, name, tmp)
+    return name
 
 
 def remove(name: str) -> None:

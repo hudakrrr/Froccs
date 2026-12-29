@@ -11,20 +11,36 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 from xml.sax.saxutils import escape
 
-from . import core, registry
+from . import core, recipes, registry
 from .i18n import _
 from .paths import (APP_ID, AUTOSTART_DIR, DESKTOP_DIR, ICON_DIR, MIME_DIR,
                     drive_c, wine_root)
 
 
 # ------------------------------------------------------------------ icons --
+
+def _biggest_icon(ico: Path) -> bytes:
+    """An .ico holding only the biggest picture of `ico`. icotool gives up on
+    a whole file when one of its small old-style pictures is odd (Fusion)."""
+    data = ico.read_bytes()
+    count = struct.unpack_from("<H", data, 4)[0]
+    entries = [struct.unpack_from("<BBBBHHII", data, 6 + 16 * i) for i in range(count)]
+    w, h, colors, zero, planes, bits, size, offset = max(
+        entries, key=lambda e: (e[0] or 256, e[5]))      # width 0 means 256
+    return (struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", w, h, colors, zero, planes, bits, size, 22)
+            + data[offset:offset + size])
+
 
 def extract_icon(exe: Path, dest_name: str) -> str:
     """Pull the biggest icon out of an .exe (needs icoutils)."""
@@ -41,6 +57,14 @@ def extract_icon(exe: Path, dest_name: str) -> str:
         out = tmp / "png"
         out.mkdir()
         subprocess.run(["icotool", "-x", "-o", str(out), str(icos[0])], capture_output=True)
+        if not any(out.iterdir()):
+            try:
+                single = tmp / "single_1.ico"
+                single.write_bytes(_biggest_icon(icos[0]))
+                subprocess.run(["icotool", "-x", "-o", str(out), str(single)],
+                               capture_output=True)
+            except (struct.error, ValueError, OSError):
+                pass
         best, best_key = None, (-1, -1)
         for png in out.glob("*.png"):
             m = re.search(r"_(\d+)x(\d+)x(\d+)\.png$", png.name)
@@ -296,7 +320,10 @@ def _protocol_desktop(app: core.App, scheme: str) -> Path:
 
 
 def register_protocols(app: core.App) -> list[str]:
-    schemes = sorted(find_protocols(app.prefix))
+    # A recipe's links are registered even before the program did it itself
+    # (Fusion registers "adskidmgr" late); the handler is looked up on arrival.
+    recipe = recipes.get(app.recipe) if app.recipe else None
+    schemes = sorted({*find_protocols(app.prefix), *(recipe.protocols if recipe else ())})
     for old in set(app.protocols) - set(schemes):
         _protocol_desktop(app, old).unlink(missing_ok=True)
     DESKTOP_DIR.mkdir(parents=True, exist_ok=True)
@@ -313,6 +340,66 @@ def register_protocols(app: core.App) -> list[str]:
                            capture_output=True)
     app.protocols = schemes
     return schemes
+
+
+def forget_links(app: core.App) -> None:
+    """Undo register_protocols after a failed or cancelled install, and give
+    the links back to another program that handles them too."""
+    files = list(DESKTOP_DIR.glob(f"froccs-{app.id}-url-*.desktop"))
+    if not files:
+        return
+    schemes = {f.name[len(f"froccs-{app.id}-url-"):-len(".desktop")] for f in files}
+    for f in files:
+        f.unlink(missing_ok=True)
+    for other in core.load_apps():
+        if other.id != app.id and schemes & set(other.protocols):
+            register_protocols(other)
+    refresh_menu()
+
+
+@contextmanager
+def catch_login_links(app: core.App, poll: float = 3.0):
+    """
+    Send login links to the program while its installer is still running.
+    Some installers (Autodesk's) have you sign in through the browser before
+    they finish. The registry is watched for link types added meanwhile.
+    """
+    stop = threading.Event()
+
+    def stamp():
+        out = []
+        for reg in ("system.reg", "user.reg"):
+            try:
+                out.append((wine_root(app.prefix) / reg).stat().st_mtime_ns)
+            except OSError:
+                pass
+        return out
+
+    def register():
+        before = set(app.protocols)
+        try:
+            if set(register_protocols(app)) != before:
+                refresh_menu()
+        except OSError:
+            pass                               # never break an install over this
+
+    def watch():
+        seen = stamp()
+        while not stop.wait(poll):
+            now = stamp()
+            if now != seen:                    # Wine saves the registry now and then
+                seen = now
+                register()
+
+    register()
+    refresh_menu()
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=10)
 
 
 def url_command(app: core.App, url: str) -> list[str]:
@@ -374,6 +461,7 @@ def finalize(app: core.App, exes: list[Path]) -> None:
     merge_detected_file_types(app)
     write_desktop_files(app)
     core.upsert_app(app)
+    core.unmark_installing(app)
 
 
 def add_programs(app: core.App, exes: list[Path], first_name: str = "") -> None:

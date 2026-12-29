@@ -62,8 +62,110 @@ HU = {
         "Windows-os hardverillesztőket telepít. Ezek Wine alatt nem működnek, így az ezeket igénylő eszközök (pl. USB-s PLC-kábelek) nem lesznek használhatók. A program többi része ettől még működhet.",
     "Uses DirectX 12: needs a Vulkan-capable GPU driver.": "DirectX 12-t használ: Vulkan-képes videokártya-illesztő kell hozzá.",
     # --- recipes
-    "Sign-in happens in your browser. When the browser asks to open the link, allow it. If login still doesn't reach Fusion, try adding FUSION_IDSDK=false under Settings → Launch options → Environment variables.":
-        "A bejelentkezés a böngészőben történik. Amikor a böngésző rákérdez a hivatkozás megnyitására, engedélyezd. Ha a bejelentkezés így sem jut el a Fusionig, próbáld meg hozzáadni a FUSION_IDSDK=false értéket: Beállítások → Indítási beállítások → Környezeti változók.",
+    "Fusion needs the Fusion extension to work properly. Add it first: Preferences → Extensions.":
+        "A Fusion megfelelő működéséhez a Fusion bővítmény kell. Előbb azt add hozzá: Beállítások → Bővítmények.",
+    "Loads slowly": "Lassan töltődik be",
+    "While it runs, GNOME waits a minute before asking whether a program that isn't responding should be closed.":
+        "Amíg fut, a GNOME egy percet vár, mielőtt megkérdezi, hogy bezárja-e a nem válaszoló programot.",
+    # --- silent installers
+    "The installer is working in the background": "A telepítő a háttérben dolgozik",
+    "It has no window of its own. This can take 10 to 30 minutes.":
+        "Nincs saját ablaka. 10–30 percig is eltarthat.",
+    "{mb} MB installed · {n} minutes": "{mb} MB telepítve · {n} perce fut",
+    "The installer hasn't written anything for {n} minutes": "A telepítő ennyi perce nem írt semmit: {n}",
+    "It may still be working. If nothing changes for a long time, it is probably stuck.":
+        "Lehet, hogy még dolgozik. Ha sokáig nem változik semmi, valószínűleg elakadt.",
+    # --- extensions
+    "Extensions":
+        "Bővítmények",
+    "Add extension…":
+        "Bővítmény hozzáadása…",
+    "Choose an extension":
+        "Válassz bővítményt",
+    "Add support for one big program, such as Autodesk Fusion. Extensions are separate downloads, so you only have what you use.":
+        "Egy-egy nagy program támogatását adják hozzá, például az Autodesk Fusionét. Külön tölthetők le, így csak az van a gépeden, amit használsz.",
+    "No extensions yet":
+        "Még nincs bővítmény",
+    "Download a .froccsext file, then add it here or drop it on the Fröccs window.":
+        "Tölts le egy .froccsext fájlt, majd add hozzá itt, vagy húzd a Fröccs ablakára.",
+    "Programs installed with it stay, but lose the extras the extension gives them.":
+        "A vele telepített programok megmaradnak, de elveszítik a bővítmény nyújtotta többletet.",
+    "Install {name}…":
+        "{name} telepítése…",
+    "Can't add this extension":
+        "Ez a bővítmény nem adható hozzá",
+    "Update {name}?":
+        "Frissíted: {name}?",
+    "Add {name}?":
+        "Hozzáadod: {name}?",
+    "Add":
+        "Hozzáadás",
+    "Version {version}, by {author}. An extension can do anything your own programs can, so only add ones from a source you trust.":
+        "{version} verzió, készítette: {author}. Egy bővítmény bármit megtehet, amit a saját programjaid, ezért csak megbízható forrásból származót adj hozzá.",
+    "{name} added":
+        "{name} hozzáadva",
+    "Adding {name}":
+        "{name} hozzáadása",
+    "Install {name} now?":
+        "Telepíted most: {name}?",
+    "You can also do it later from the ☰ menu.":
+        "Később is megteheted a ☰ menüből.",
+    "This isn't a valid Fröccs extension.":
+        "Ez nem érvényes Fröccs-bővítmény.",
+    "{name} needs Fröccs {version} or newer.":
+        "A(z) {name} bővítményhez legalább a Fröccs {version} verziója kell.",
+    "Not enough free disk space for the extension.":
+        "Nincs elég szabad hely a bővítményhez.",
+    "Getting the program's own Proton version":
+        "A program saját Proton-verziójának beszerzése",
+    "The Proton version is damaged (checksum mismatch). Try again.":
+        "A Proton-verzió sérült (nem egyezik az ellenőrző összeg). Próbáld újra.",
+    "Unpacking":
+        "Kicsomagolás",
+    # --- downloading a program's own installer
+    "Downloads the full installer": "A teljes telepítőt tölti le",
+    "About {size} MB, directly from the maker.": "Kb. {size} MB, közvetlenül a gyártótól.",
+    "Use the full installer instead (recommended)": "Inkább a teljes telepítő használata (ajánlott)",
+    "The small web installer often fails under Wine. Fröccs downloads the full one from the maker, about {size} MB.":
+        "A kis webes telepítő Wine alatt gyakran hibázik. A Fröccs letölti a gyártótól a teljeset, kb. {size} MB.",
+    "Downloading the installer\n{got} of {total} MB": "A telepítő letöltése\n{got} / {total} MB",
+    "Not enough free disk space for the download.": "Nincs elég szabad hely a letöltéshez.",
+    "Download cancelled": "Letöltés megszakítva",
+    "Add a portable program": "Hordozható program hozzáadása",
+    "From a folder…": "Mappából…",
+    "From a single .exe…": "Egyetlen .exe fájlból…",
+    "Choose the program's folder": "Válaszd ki a program mappáját",
+    "Portable program: {name}": "Hordozható program: {name}",
+    "Copied into its own environment": "Saját környezetbe másolva",
+    "{size} MB, {n} files. The original stays where it is.":
+        "{size} MB, {n} fájl. Az eredeti a helyén marad.",
+    "This is a portable program": "Ez egy hordozható program",
+    "It runs without installing. Fröccs copies it and adds it to the apps menu.":
+        "Telepítés nélkül fut. A Fröccs lemásolja, és felveszi az alkalmazásmenübe.",
+    "That's not a Windows program (.exe).": "Ez nem Windows-program (.exe).",
+    "Choose the program's own folder, not one with everything in it.":
+        "A program saját mappáját válaszd, ne olyat, amiben minden benne van.",
+    "There's no Windows program (.exe) in this folder.":
+        "Ebben a mappában nincs Windows-program (.exe).",
+    "Not enough free disk space to copy the program.":
+        "Nincs elég szabad hely a program másolásához.",
+    "Copying the program ({size} MB)": "A program másolása ({size} MB)",
+    "The program couldn't be copied: {error}": "A programot nem sikerült lemásolni: {error}",
+    "The installer couldn't be downloaded": "A telepítőt nem sikerült letölteni",
+    "The program's own Proton version couldn't be added":
+        "A program saját Proton-verzióját nem sikerült hozzáadni",
+    "Use regular Proton": "Sima Proton használata",
+    "Regular Proton may work too, but that isn't tested. You can change the version later in the program's settings.":
+        "Sima Protonnal is működhet, de ezt nem teszteltük. A verziót később is módosíthatod a program beállításaiban.",
+    "If you already have the file, choose it. You can also download it in a browser or on another computer: {link}":
+        "Ha már megvan a fájl, válaszd ki. Letöltheted böngészőben vagy egy másik gépen is: {link}",
+    "{file} isn't the right file, or it's damaged. {wanted} is needed.":
+        "A(z) {file} nem a megfelelő fájl, vagy sérült. Ez kell: {wanted}.",
+    "Choose file…": "Fájl kiválasztása…",
+    "Try again": "Újrapróbálás",
+    "The download was cut off. Please try again.": "A letöltés megszakadt. Próbáld újra.",
+    "Download failed: {error}": "A letöltés nem sikerült: {error}",
+    "Setting the Windows version": "A Windows-verzió beállítása",
     "Recent AutoCAD, Inventor and Revit versions often fail to install or start under Wine. It's worth a try, but plan for a Windows VM (WinBoat) if it doesn't work.":
         "Az újabb AutoCAD, Inventor és Revit verziók Wine alatt gyakran nem települnek vagy nem indulnak el. Érdemes megpróbálni, de ha nem megy, számolj Windows-os virtuális géppel (WinBoat).",
     "In the CODESYS installer choose a custom setup and keep only CODESYS itself: deselect Gateway, OPC and Control services. Don't install the SVN plug-in, it breaks the installation.":
@@ -268,7 +370,18 @@ HU = {
     "main": "fő",
     "No adapter is plugged in right now.": "Jelenleg nincs csatlakoztatva átalakító.",
     "Faster for heavy, multi-threaded programs.": "Gyorsabb a nehéz, többszálú programoknál.",
-    "Not available: see the health check.": "Nem elérhető: lásd az állapotellenőrzést.",
+    "Turn on": "Bekapcsolás",
+    "Makes heavy, multi-threaded programs faster. It's off on this computer.":
+        "Gyorsabbá teszi a nehéz, többszálú programokat. Ezen a gépen ki van kapcsolva.",
+    "NTSYNC is on. Restart open programs.": "NTSYNC bekapcsolva. Indítsd újra a futó programokat.",
+    "NTSYNC is on, but only until the computer restarts.":
+        "Az NTSYNC bekapcsolva, de csak a gép újraindításáig.",
+    "NTSYNC couldn't be turned on. It needs Linux 6.14 or newer, with the ntsync kernel module.":
+        "Az NTSYNC-et nem sikerült bekapcsolni. Linux 6.14 vagy újabb kell hozzá, az ntsync kernelmodullal.",
+    "The system didn't allow it: it needs an administrator's password.":
+        "A rendszer nem engedte: rendszergazdai jelszó kell hozzá.",
+    "Couldn't ask for the password (pkexec is missing). The health check has a command for the terminal.":
+        "Nem sikerült jelszót kérni (hiányzik a pkexec). Az állapotellenőrzésben van egy parancs a terminálhoz.",
     "Delete": "Törlés",
     "Restored": "Visszaállítva",
     "You already have the newest version.": "Már a legújabb verzió van meg.",
@@ -477,3 +590,10 @@ def apply_toolkit_language() -> None:
 
 def _(text: str) -> str:
     return _TABLE.get(text, text)
+
+
+def add(language: str, table: dict) -> None:
+    """Texts of an extension. Fröccs' own ones win."""
+    if language == _pick_language():
+        for k, v in table.items():
+            _TABLE.setdefault(k, v)

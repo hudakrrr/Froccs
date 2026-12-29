@@ -12,6 +12,8 @@ DATA_DIR = _XDG_DATA / "froccs"
 PREFIX_DIR = DATA_DIR / "prefixes"        # one Windows environment per app
 TEMPLATE_DIR = DATA_DIR / "templates"     # ready-made environments to copy
 SNAPSHOT_DIR = DATA_DIR / "snapshots"     # restore points
+DOWNLOAD_DIR = DATA_DIR / "downloads"     # installers Fröccs fetched itself
+EXTENSION_DIR = DATA_DIR / "extensions"   # see extensions.py
 ICON_DIR = DATA_DIR / "icons"
 LOG_DIR = DATA_DIR / "logs"
 DB_FILE = DATA_DIR / "apps.json"
@@ -25,6 +27,7 @@ COMPAT_TOOLS = _XDG_DATA / "Steam" / "compatibilitytools.d"   # where umu keeps 
 
 APP_ID = "io.github.froccs.Froccs"
 EXPORT_SUFFIX = ".froccs"
+EXTENSION_SUFFIX = ".froccsext"
 
 # Where versions before 0.5 kept things (only used by migrate.py)
 OLD_NAME = "winshelf"
